@@ -136,10 +136,14 @@ class Ledger:
     def _changed(db: sqlite3.Connection) -> None:
         db.execute("UPDATE metadata SET value = CAST(value AS INTEGER) + 1 WHERE key = 'revision'")
 
-    def add(self, entries: list[Entry]) -> list[int]:
+    def add(self, entries: list[Entry], *, expected: list[Entry] | None = None) -> list[int]:
         if not entries:
             raise LedgerError("There are no transactions to save.")
         with self.connect() as db:
+            if expected is not None:
+                db.execute("BEGIN IMMEDIATE")
+                if self.all_from(db) != expected:
+                    raise LedgerError("Transactions changed during review. Refresh matches before importing.")
             ids = self._insert(db, entries)
             self._changed(db)
             return ids

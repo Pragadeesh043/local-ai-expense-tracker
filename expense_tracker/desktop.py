@@ -14,15 +14,16 @@ from dataclasses import replace
 from datetime import date
 from functools import partial
 from pathlib import Path
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 from urllib.parse import urlsplit
 from zipfile import BadZipFile
 
+from .agents import DesktopAgents
 from .config import Settings
 from .ledger import Entry, Ledger, LedgerError, as_cents, money
-from .ledger_assistant import answer_question, parse_note
 from .ledger_report import breakdown, month_groups, monthly_balances, sync_report
 from .llm import OllamaClient, OllamaError
+from .passbook import PassbookError, PasswordRequired, import_approved, read_passbook, reconcile, safe_entry
 from .schema import Category, PaymentMethod
 
 
@@ -64,6 +65,7 @@ class Desktop:
         self.report = report
         self.currency = settings.default_currency.strip().upper()
         self.client = OllamaClient(settings.ollama_url, settings.model, settings.timeout_s, think=False)
+        self.agents = DesktopAgents(settings)
         self.ledger: Ledger | None = None
         self.entries: list[Entry] = []
         self.undo_ids: list[int] = []
@@ -76,6 +78,7 @@ class Desktop:
         self.month = tk.StringVar(value=date.today().isoformat()[:7])
         self.code = tk.StringVar(value=self.currency)
         self.filter = tk.StringVar()
+        self.category_filter = tk.StringVar(value="All categories")
         self.auto = tk.BooleanVar(value=True)
         self.motion = tk.BooleanVar(value=True)
         self._chart_job: str | None = None
@@ -336,6 +339,9 @@ class Desktop:
         row.pack(fill="x", pady=(8, 10))
         ttk.Label(row, text="Search").pack(side="left")
         ttk.Entry(row, textvariable=self.filter).pack(side="left", padx=8, fill="x", expand=True)
+        category = ttk.Combobox(row, textvariable=self.category_filter, state="readonly", width=15,
+                                values=("All categories", *(item.value for item in Category), "Income only"))
+        category.pack(side="left", padx=(0, 8))
         ttk.Button(row, text="Refresh", command=self.reload).pack(side="right")
         ttk.Button(row, text="Delete", command=self.delete).pack(side="right", padx=4)
         ttk.Button(row, text="Edit", command=self.edit).pack(side="right")
@@ -345,6 +351,7 @@ class Desktop:
         )
         self.history.bind("<Double-1>", lambda event: self.edit() if self.history.identify_row(event.y) else None)
         self.filter.trace_add("write", lambda *_: self.refresh_history())
+        self.category_filter.trace_add("write", lambda *_: self.refresh_history())
 
     def _ask_tab(self, page) -> None:
         ttk.Label(page, text="Ask about your money", style="Section.TLabel").pack(anchor="w", pady=(0, 13))
@@ -357,11 +364,214 @@ class Desktop:
         self.question.bind("<Control-Return>", lambda _event: (self.ask(), "break")[1])
         ttk.Button(composer, text="Ask", style="Accent.TButton", command=self.ask).pack(anchor="w", pady=(9, 0))
         ttk.Label(page, text="Answer", style="Subheading.TLabel").pack(anchor="w", pady=(0, 6))
-        self.answer = self._text(page, 11, readonly=True)
-        self.answer.pack(fill="both", expand=True)
+        response = ttk.Frame(page)
+        response.pack(fill="both", expand=True)
+        self.answer = self._text(response, 11, readonly=True)
+        scroll = ttk.Scrollbar(response, orient="vertical", command=self.answer.yview)
+        self.answer.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        self.answer.pack(side="left", fill="both", expand=True)
+
+    def open_passbook(self) -> None:
+        if self.busy or self.ledger is None:
+            return
+        filename = filedialog.askopenfilename(parent=self.root, filetypes=[("PDF passbook", "*.pdf")])
+        if filename:
+            self._read_passbook(Path(filename))
+
+    def _read_passbook(self, path: Path, password: str | None = None) -> None:
+        ledger = self.ledger
+        currency = self.currency
+
+        def read():
+            try:
+                return read_passbook(path, currency, password), ledger.entries()
+            except PassbookError:
+                raise
+            except Exception:
+                raise PassbookError("The passbook could not be processed locally.") from None
+
+        def ready(result):
+            rows, snapshot = result
+            self.status.set("Passbook ready for review.")
+            self._review_passbook(rows, snapshot)
+
+        def failed(error):
+            self.status.set("No passbook entries were saved.")
+            if isinstance(error, PasswordRequired):
+                value = simpledialog.askstring("Encrypted PDF", "Enter the PDF password.", show="*", parent=self.root)
+                if value is not None:
+                    self._read_passbook(path, value)
+                return
+            messagebox.showerror("Reconcile passbook", _message(error), parent=self.root)
+
+        self.run("Reading passbook locally…", read, ready, failed)
+
+    def _review_passbook(self, rows, snapshot: list[Entry]) -> None:
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Reconcile passbook")
+        dialog.transient(self.root)
+        dialog.grab_set()
+        dialog.geometry("920x570")
+        panel = ttk.Frame(dialog, padding=14)
+        panel.pack(fill="both", expand=True)
+        ttk.Label(panel, text="Reconcile passbook", style="Subheading.TLabel").pack(anchor="w")
+        ttk.Label(panel, text="Select a row to see its possible ledger matches. Approve only entries you want to add.",
+                  wraplength=850).pack(anchor="w", pady=(2, 8))
+        skipped = [str(row.page) for row in rows if row.skipped_page]
+        if skipped:
+            ttk.Label(panel, text=f"Skipped pages: {', '.join(skipped)}. Review those pages separately.",
+                      wraplength=850, foreground="#A63824").pack(anchor="w", pady=(0, 8))
+        tree = self._tree(panel, ("Add", "Page", "Date", "Type", "Amount", "Category", "Match"),
+                          (53, 55, 116, 90, 110, 110, 200), 9)
+        ttk.Label(panel, text="Review details", style="Subheading.TLabel").pack(anchor="w", pady=(8, 4))
+        details = self._text(panel, 5, readonly=True)
+        details.pack(fill="x")
+        approved: set[int] = set()
+        paired: dict[int, int] = {}
+        chosen: list[Entry] = []
+        matches = reconcile(rows, snapshot)
+
+        def draw():
+            for index, (row, match) in enumerate(zip(rows, matches, strict=True)):
+                entry = row.entry
+                values = ("Yes" if index in approved else "", row.page, row.day,
+                          entry.kind.title() if entry else "", f"{money(entry.cents)} {entry.currency}" if entry else "",
+                          entry.category if entry else "", "Already logged" if index in paired else match.status)
+                if tree.exists(str(index)):
+                    tree.item(str(index), values=values)
+                else:
+                    tree.insert("", "end", iid=str(index), values=values)
+
+        def selected():
+            selection = tree.selection()
+            return int(selection[0]) if selection else None
+
+        def highlight(_event=None):
+            index = selected()
+            details.configure(state="normal")
+            details.delete("1.0", "end")
+            if index is not None:
+                row, match = rows[index], matches[index]
+                lines = [*row.issues]
+                if match.candidates:
+                    lines.append("Ledger candidates (each existing row can cover only one passbook row):")
+                    lines.extend(f"#{entry.id}  |  {entry.day}  |  {entry.name}  |  "
+                                 f"{money(entry.cents)} {entry.currency}  |  {entry.category or entry.kind}"
+                                 for entry in match.candidates)
+                elif not lines:
+                    lines.append("No exact date, direction, currency, and amount in the current ledger.")
+                details.insert("1.0", "\n".join(lines))
+            details.configure(state="disabled")
+
+        def edit():
+            nonlocal matches
+            index = selected()
+            if index is None:
+                return
+            row = rows[index]
+            if row.skipped_page:
+                messagebox.showinfo("Reconcile passbook", "This page could not be read. Check it separately.", parent=dialog)
+                return
+            entry = self.form(row.entry, parent=dialog, passbook=True)
+            if entry is None:
+                return
+            rows[index] = replace(row, day=entry.day, entry=entry)
+            approved.clear()
+            paired.clear()
+            matches = reconcile(rows, snapshot)
+            draw()
+            highlight()
+
+        def approve():
+            index = selected()
+            if index is None:
+                return
+            if index in paired:
+                messagebox.showinfo("Reconcile passbook", "Clear the existing match before approving this row.", parent=dialog)
+                return
+            if index in approved:
+                approved.remove(index)
+            else:
+                row = rows[index]
+                if row.entry is None:
+                    hint = ("Check the skipped page separately." if row.skipped_page
+                            else "Edit this row before approving it.")
+                    messagebox.showinfo("Reconcile passbook", hint, parent=dialog)
+                    return
+                if matches[index].status != "No match found" and not messagebox.askyesno(
+                    "Approve for import",
+                    "This row has a possible match or needs review. Confirm you want to add it as a new transaction.",
+                    parent=dialog,
+                ):
+                    return
+                approved.add(index)
+            draw()
+
+        def mark_logged():
+            index = selected()
+            if index is None:
+                return
+            if index in paired:
+                paired.pop(index)
+            else:
+                available = [entry.id for entry in matches[index].candidates if entry.id not in paired.values()]
+                if not available:
+                    messagebox.showinfo("Reconcile passbook", "No unused ledger match is available.", parent=dialog)
+                    return
+                choice = simpledialog.askinteger(
+                    "Match existing transaction",
+                    "Enter the ledger row ID to match. Available IDs: " + ", ".join(map(str, available)),
+                    parent=dialog,
+                )
+                if choice is None:
+                    return
+                if choice not in available:
+                    messagebox.showerror("Reconcile passbook", "Choose an unused ID from the matching rows.", parent=dialog)
+                    return
+                approved.discard(index)
+                paired[index] = choice
+            draw()
+
+        def finish():
+            if not approved:
+                messagebox.showinfo("Reconcile passbook", "Approve at least one row to import.", parent=dialog)
+                return
+            chosen.extend(rows[index].entry for index in sorted(approved))
+            dialog.destroy()
+
+        tree.bind("<<TreeviewSelect>>", highlight)
+        tree.bind("<Double-1>", lambda _event: edit())
+        buttons = ttk.Frame(panel)
+        buttons.pack(fill="x", pady=(8, 0))
+        ttk.Button(buttons, text="Edit selected", command=edit).pack(side="left")
+        ttk.Button(buttons, text="Toggle approval", command=approve).pack(side="left", padx=5)
+        ttk.Button(buttons, text="Mark or clear match", command=mark_logged).pack(side="left", padx=5)
+        ttk.Button(buttons, text="Import approved", style="Accent.TButton", command=finish).pack(side="right")
+        ttk.Button(buttons, text="Cancel", command=dialog.destroy).pack(side="right", padx=5)
+        draw()
+        self.root.wait_window(dialog)
+        if not chosen:
+            self.status.set("Passbook closed. No entries saved.")
+            return
+
+        def saved(ids):
+            self.undo_ids = ids
+            self.undo_button.configure(state="normal")
+            self._changed(f"Imported {len(ids)} passbook transactions.", saved_ids=ids)
+
+        def stale(error):
+            self.status.set("No passbook entries were saved.")
+            messagebox.showerror("Reconcile passbook", _message(error), parent=self.root)
+            self.run("Refreshing passbook matches…", self.ledger.entries,
+                     lambda refreshed: self._review_passbook(rows, refreshed))
+
+        self.run("Saving approved passbook rows…", partial(import_approved, self.ledger, chosen, snapshot), saved, stale)
 
     def _settings_tab(self, page) -> None:
         ttk.Label(page, text="Settings", style="Section.TLabel").pack(anchor="w", pady=(0, 13))
+        ttk.Button(page, text="Reconcile passbook", style="Accent.TButton",
+                   command=self.open_passbook).pack(anchor="w", pady=(0, 12))
         connection = self._surface(page)
         ttk.Label(connection, text="Local setup", style="SurfaceHeading.TLabel").pack(anchor="w", pady=(0, 5))
         for label, value in (
@@ -491,10 +701,13 @@ class Desktop:
 
     def refresh_history(self) -> None:
         query = self.filter.get().strip().casefold()
+        category = self.category_filter.get()
         self.history.delete(*self.history.get_children())
         for index, item in enumerate(self.entries):
             searchable = " ".join((item.day, item.kind, item.name, item.category, item.payment, item.note, item.currency))
-            if query in searchable.casefold():
+            matches_category = (category == "All categories" or category == item.category
+                                or (category == "Income only" and item.kind == "income"))
+            if matches_category and query in searchable.casefold():
                 self.history.insert("", "end", iid=str(item.id), tags=("alternate",) if index % 2 else (), values=(
                     item.day, item.kind.title(), item.name, item.category, item.payment,
                     f"{money(item.cents)} {item.currency}",
@@ -653,7 +866,7 @@ class Desktop:
             self.status.set("Draft kept. No entries saved.")
             messagebox.showerror("Could not log note", _message(error), parent=self.root)
 
-        self.run("Reading your note with Ollama…", partial(parse_note, original, self.settings, self.client), parsed, failed)
+        self.run("Reading your note with Ollama…", partial(self.agents.log, original), parsed, failed)
 
     def review(self, items: list[Entry], warning: str) -> list[Entry]:
         dialog = tk.Toplevel(self.root)
@@ -704,7 +917,7 @@ class Desktop:
         self.root.wait_window(dialog)
         return result
 
-    def form(self, item: Entry | None = None, *, parent=None) -> Entry | None:
+    def form(self, item: Entry | None = None, *, parent=None, passbook=False) -> Entry | None:
         parent = parent or self.root
         previous_grab = parent.grab_current()
         dialog = tk.Toplevel(parent)
@@ -723,6 +936,8 @@ class Desktop:
             ("Payment method", item.payment if item and item.payment else "Unknown", tuple(p.value for p in PaymentMethod)),
             ("Note", item.note if item else "", ()),
         )
+        if passbook:
+            fields = fields[:-1]
         variables = []
         for row, (label, value, options) in enumerate(fields):
             var = tk.StringVar(value=value)
@@ -734,10 +949,14 @@ class Desktop:
         result: list[Entry] = []
 
         def save():
-            kind, day, amount, code, name, category, payment, note = (var.get().strip() for var in variables)
+            values = [var.get().strip() for var in variables]
+            if passbook:
+                values.append("")
+            kind, day, amount, code, name, category, payment, note = values
             try:
-                result.append(Entry(kind, day, as_cents(amount), code.upper(), name,
-                                    category if kind == "expense" else "", payment if kind == "expense" else "", note))
+                entry = Entry(kind, day, as_cents(amount), code.upper(), name,
+                              category if kind == "expense" else "", payment if kind == "expense" else "", note)
+                result.append(safe_entry(entry) if passbook else entry)
             except LedgerError as exc:
                 messagebox.showerror("Check transaction", str(exc), parent=dialog)
                 return
@@ -813,8 +1032,9 @@ class Desktop:
 
         question = self.question.get("1.0", "end-1c")
         currency = self.code.get()
+        selected_month = self.month.get()
         self.run("Working on your question…",
-                 lambda: answer_question(question, self.ledger.entries(), currency, self.client),
+                 lambda: self.agents.ask(question, self.ledger.entries(), currency, selected_month=selected_month),
                  done)
 
     def check_model(self) -> None:

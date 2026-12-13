@@ -1,33 +1,65 @@
 # Local AI Expense Tracker
 
-Log income and expenses in plain language from a Windows desktop app. Ollama interprets notes locally, SQLite stores the ledger, and the app keeps a separate Excel report up to date.
+A Windows expense tracker with an interactive WebView2 dashboard, recurring category budgets, and a local assistant that supports follow-up questions. Log income and expenses in plain language, reconcile bank passbooks, and keep an Excel report up to date. Ollama processes notes locally and SQLite stores the ledger.
 
 ## Windows quick start
 
-Install Python 3.11 or newer with Tkinter and [Ollama for Windows](https://ollama.com/download/windows). Start Ollama, then run these commands from the project folder in PowerShell.
+Install Python 3.11 or newer, Node.js for the frontend build, the Microsoft Edge WebView2 Runtime, and [Ollama for Windows](https://ollama.com/download/windows). Start Ollama, then run these commands from the project folder in PowerShell.
 
 ```powershell
 py -3 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ollama pull qwen3.5:4b
-.\.venv\Scripts\python.exe -m expense_tracker.desktop
+npm --prefix frontend ci
+npm --prefix frontend run build
+.\.venv\Scripts\python.exe launch_web_desktop.pyw
 ```
 
 Enter a test note such as `salary 75000 today + cab 490 UPI yesterday + lunch 330 cash yesterday`. The app can save clear notes automatically. If a note needs review, you can edit or remove the extracted entries before saving. Press **Ctrl+Enter** to submit a note.
 
 Use **Settings → Check Ollama** if the model is unavailable. **Manual entry**, browsing the ledger, and common balance and arithmetic questions work with Ollama offline.
 
-## Desktop workflow
+## Local agents
+
+The desktop app uses LangGraph to route each request through a supervisor and the relevant expense, income, or ledger analysis specialist. LangChain calls the configured local Ollama model with thinking disabled. The supervisor checks worker results against the original note. Review is required when part of a batch is missing or inconsistent. SQLite writes and ledger calculations stay in Python.
+
+## Desktop features
 
 | Screen | What you can do |
 | --- | --- |
-| **Log** | Record multiple expenses and income entries from one note. Turn off automatic saving to review every note, or use **Undo last save** to reverse the most recent batch. |
-| **Dashboard** | Choose a month and currency. Review opening balance, income, spending, closing balance, savings rate, and breakdowns by category, merchant, and payment method. |
-| **Transactions** | Search recorded entries and edit or delete them. |
-| **Ask** | Ask read-only questions such as `Closing balance last month`, `How much did I spend on food last month?`, or `15% of 42500`. The app calculates results from the ledger and displays the relevant period and currency. |
-| **Settings** | Check Ollama, import an existing workbook, retry the Excel update, or turn off chart and activity animations. |
+| **Dashboard** | Choose a month and currency. View a 12-month cash-flow chart, category spending, month-over-month changes, top merchants, and payment methods. Select a chart point or category to open matching transactions. |
+| **Transactions** | Search and filter by month, currency, category, or type. Add, edit, and delete entries. |
+| **Log** | Record expenses and income from one note. Review ambiguous entries, switch to manual entry, or undo the most recent saved batch. |
+| **Budgets** | Set recurring monthly spending limits for each category and currency. See spending, remaining allowance, and any amount over budget. |
+| **Ask** | List transactions, compare periods, calculate totals, and ask follow-up questions. Open **View matching transactions** to inspect the rows behind a ledger answer. |
+| **Passbook** | Compare a bank PDF with the ledger and import only the rows you approve. |
+| **Settings** | Check Ollama, import an existing workbook, retry the Excel export, or enable **Reduce motion**. |
 
-Each currency has its own running balance. A month opens with the previous closing balance, even if intervening months had no activity. For example, an opening balance of ₹500 and spending of ₹125 with no new income leaves ₹375 to carry forward. The savings rate uses only that month’s income and spending.
+The dashboard shows opening balance, income, spending, closing balance, and savings rate. Each currency has a separate running balance. If October ends at ₹500 and November has ₹125 in spending with no income, November ends at ₹375. Empty months carry the balance forward, and the savings rate uses the selected month’s income and spending.
+
+### Category budgets
+
+A limit starts in the month selected when you save it and repeats in later months. Changing it in a later month preserves earlier limits. Unused allowance expires at the end of each month. Enter 0 to turn off a limit from the selected month onward.
+
+### Ask follow-ups
+
+1. Ask **How much did I spend on food this month?**
+2. Ask **What about last month?** Ask keeps the spending metric, category, and currency while changing the date range.
+3. Use **View matching transactions** to inspect the rows in the answer.
+
+A standalone question uses its own filters. **Clear conversation** or closing the app clears the in-memory follow-up context. Ordinary arithmetic and common balance questions also work when Ollama is unavailable.
+
+### WebView2 and the fallback app
+
+The desktop executable bundles a React and TypeScript interface and Apache ECharts. The interface assets load locally, and Python handles ledger calculations, Excel export, Ollama, and passbook processing. To open the Tkinter fallback from the project folder, run `.\.venv\Scripts\python.exe -m expense_tracker.desktop`. Both interfaces use the same ledger and Excel report paths by default.
+
+## Reconcile an e-passbook
+
+Open **Passbook** and choose a PDF using the Date, Particulars, Deposits, Withdrawals, and Balance layout. The app reads embedded text first. For scans, install Tesseract with English language data and make it available on PATH or at its standard Windows installation path.
+
+Compare the extracted rows with the desktop ledger. You can inspect possible matches, pair a statement row with an existing transaction, and edit and approve new transactions individually. Each existing transaction can be paired once. Approve only the transactions you want to add, then choose **Import approved**. The app refreshes the Excel report after saving. A page that cannot be read is flagged in the review screen, and rows from readable pages remain available.
+
+PDFs are processed locally without Ollama. The app leaves the original file in place and saves only the approved transaction fields. It does not retain PDF passwords or original bank narration.
 
 ## Ledger and Excel report
 
@@ -35,7 +67,6 @@ Each currency has its own running balance. A month opens with the previous closi
 | --- | --- |
 | SQLite ledger | `%LOCALAPPDATA%\Expense Tracker\transactions.sqlite3` |
 | Generated Excel report | `%USERPROFILE%\Documents\Expense Tracker\expenses.xlsx` |
-| Application log | `%LOCALAPPDATA%\Expense Tracker\app.log` |
 
 - When an `expenses.xlsx` workbook is present in the launch directory, the app can import it once per ledger. Use **Settings → Import existing workbook** or `--import-from PATH` to choose a different source. The import leaves the source file intact.
 - Make corrections in **Transactions**. The app regenerates its Excel report with a dashboard, filterable **Expenses** and **Income** sheets, and a **Monthly Summary** with opening balances, net changes, and closing balances by currency.
@@ -45,12 +76,16 @@ Use `--data DIRECTORY` to choose another ledger folder and `--report PATH` to ch
 
 ## Build the Windows executable
 
+From the project folder, run the Python setup in **Windows quick start**, then build the frontend and package the app.
+
 ```powershell
+npm --prefix frontend ci
+npm --prefix frontend run build
 .\.venv\Scripts\python.exe -m pip install pyinstaller
-.\.venv\Scripts\python.exe -m PyInstaller --onefile --windowed --name ExpenseTracker launch_desktop.pyw
+.\.venv\Scripts\python.exe -m PyInstaller --onefile --windowed --name ExpenseTracker --add-data "frontend/dist;frontend/dist" --collect-all webview --collect-all pythonnet --collect-all clr_loader --collect-all pypdfium2_raw --hidden-import PIL.Image launch_web_desktop.pyw
 ```
 
-Open `dist\ExpenseTracker.exe`. The executable still uses your locally installed Ollama and model. When launching the executable outside the project folder, select your existing workbook from **Settings** if you want to import it.
+Open `dist\ExpenseTracker.exe`. The executable uses the installed WebView2 Runtime and connects to your local Ollama model for AI features. When launching the executable outside the project folder, select your existing workbook from **Settings** if you want to import it.
 
 ## Command line
 
@@ -84,5 +119,6 @@ The CLI writes directly to its own Excel workbook, independently of the desktop 
 ## Tests
 
 ```powershell
+npm --prefix frontend run build
 .\.venv\Scripts\python.exe -m pytest -q
 ```
