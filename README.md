@@ -2,6 +2,16 @@
 
 A Windows expense tracker with an interactive WebView2 dashboard, recurring category budgets, and a local assistant that supports follow-up questions. Log income and expenses in plain language, reconcile bank passbooks, and keep an Excel report up to date. Ollama processes notes locally and SQLite stores the ledger.
 
+## Screenshots
+
+These screenshots use a sample ledger.
+
+![Dashboard with cash flow and category spending charts](docs/screenshots/dashboard.png)
+
+![Recurring category budgets and spending progress](docs/screenshots/budgets.png)
+
+![Monthly spending comparison and month-end checklist](docs/screenshots/monthly-review.png)
+
 ## Windows quick start
 
 Install Python 3.11 or newer, Node.js for the frontend build, the Microsoft Edge WebView2 Runtime, and [Ollama for Windows](https://ollama.com/download/windows). Start Ollama, then run these commands from the project folder in PowerShell.
