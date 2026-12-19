@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
 from dataclasses import asdict, replace
 from datetime import date
 import json
@@ -23,6 +24,7 @@ from .ledger import Entry, Ledger, LedgerError, as_cents
 from .ledger_assistant import Query, _balance_query, matching_rows, run_query
 from .ledger_report import breakdown, month_groups, monthly_balances, sync_report
 from .llm import OllamaClient, OllamaError
+from .monthly_review import ReviewProgress, review_snapshot
 from .passbook import PasswordRequired, Row, import_approved, read_passbook, reconcile, safe_entry
 from .schema import Category, PaymentMethod
 
@@ -79,8 +81,8 @@ class Budgets:
             db.execute("INSERT OR REPLACE INTO category_budgets VALUES (?, ?, ?, ?)",
                        (code, category.value, month, cents))
 
-    def read(self, entries: list[Entry], month: str, code: str) -> list[dict]:
-        with self.ledger.connect() as db:
+    def read(self, entries: list[Entry], month: str, code: str, *, connection=None) -> list[dict]:
+        with (self.ledger.connect() if connection is None else nullcontext(connection)) as db:
             limits = {r["category"]: r["cents"] for r in db.execute(
                 """SELECT category, cents FROM category_budgets
                    WHERE currency=? AND starting_month<=? ORDER BY starting_month""", (code, month))}
@@ -127,6 +129,13 @@ class Input(BaseModel):
 class Period(Input):
     month: str
     currency: str
+
+
+class ReviewInput(Period):
+    fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
+    ledger_complete: bool
+    passbook_checked: bool
+    mark_reviewed: bool = False
 
 
 class BudgetInput(Period):
@@ -193,6 +202,7 @@ class DesktopBridge:
         self.code = currency_code(settings.default_currency.strip().upper())
         self.ledger = Ledger(data / "transactions.sqlite3")
         self.budgets = Budgets(self.ledger)
+        self.reviews = ReviewProgress(self.ledger)
         self.agents = DesktopAgents(settings)
         self.window = None
         self.previous: Query | None = None
@@ -213,6 +223,7 @@ class DesktopBridge:
         self._operations = {
             "bootstrap": (Input, self._bootstrap), "dashboard": (Period, self._dashboard),
             "transactions": (Input, lambda _: [asdict(e) for e in self.ledger.entries()]),
+            "review": (Period, self._review), "review_save": (ReviewInput, self._review_save),
             "budget_save": (BudgetInput, self._budget), "parse": (TextInput, self._parse),
             "save": (SaveInput, self._save), "delete": (Identity, self._delete),
             "undo": (Input, self._undo), "ask": (AskInput, self._ask),
@@ -248,6 +259,24 @@ class DesktopBridge:
         month, code = month_key(request.month), currency_code(request.currency)
         rows = self.ledger.entries()
         return {**dashboard(rows, month, code), "budgets": self.budgets.read(rows, month, code)}
+
+    def _review_snapshot(self, db, month, code):
+        entries = self.ledger.all_from(db)
+        figures = dashboard(entries, month, code)
+        return review_snapshot(entries, figures, self.budgets.read(entries, month, code, connection=db), code)
+
+    def _review(self, request):
+        month, code = month_key(request.month), currency_code(request.currency)
+        with self.ledger.connect() as db:
+            db.execute("BEGIN")
+            return self.reviews.attach(db, month, code, self._review_snapshot(db, month, code))
+
+    def _review_save(self, request):
+        month, code = month_key(request.month), currency_code(request.currency)
+        return self.reviews.save(
+            month, code, lambda db: self._review_snapshot(db, month, code), request.fingerprint,
+            request.ledger_complete, request.passbook_checked, request.mark_reviewed,
+        )
 
     def _budget(self, request):
         self.budgets.save(request.month, request.currency, request.category, request.amount)
@@ -472,10 +501,32 @@ def smoke_window(window, marker: Path) -> None:
         window.evaluate_js("Array.from(document.querySelectorAll('nav button')).find(b => b.textContent.includes('Budgets')).click()")
         while monotonic() - started < 40:
             if window.evaluate_js("document.querySelectorAll('.budget').length === 7"):
-                marker.write_text(json.dumps({"dashboard": True, "budgets": True}), encoding="utf-8")
-                return
+                break
             sleep(.25)
-        raise RuntimeError("The budget screen did not render.")
+        else:
+            raise RuntimeError("The budget screen did not render.")
+        window.evaluate_js("Array.from(document.querySelectorAll('nav button')).find(b => b.textContent.includes('Monthly review')).click()")
+
+        def wait_for(script, message):
+            deadline = monotonic() + 8
+            while monotonic() < deadline:
+                if window.evaluate_js(script):
+                    return
+                sleep(.15)
+            raise RuntimeError(message)
+
+        wait_for("!!document.querySelector('[data-review-ready]') && !!document.querySelector('#month-checklist')",
+                 "The monthly review and checklist did not render.")
+        window.evaluate_js("document.querySelectorAll('#month-checklist input')[0].click()")
+        wait_for("document.querySelectorAll('#month-checklist input')[0].checked && !document.querySelectorAll('#month-checklist input')[1].disabled",
+                 "The first checklist confirmation did not save.")
+        window.evaluate_js("document.querySelectorAll('#month-checklist input')[1].click()")
+        wait_for("Array.from(document.querySelectorAll('#month-checklist button')).some(b => b.textContent === 'Mark reviewed' && !b.disabled)",
+                 "The completed checklist could not be marked reviewed.")
+        window.evaluate_js("Array.from(document.querySelectorAll('#month-checklist button')).find(b => b.textContent === 'Mark reviewed').click()")
+        wait_for("document.querySelector('#month-checklist .badge').textContent === 'Reviewed'",
+                 "The checklist did not show its saved review status.")
+        marker.write_text(json.dumps({"dashboard": True, "budgets": True, "review": True}), encoding="utf-8")
     except Exception as exc:
         marker.write_text(json.dumps({"error": f"{type(exc).__name__}: {exc}"}), encoding="utf-8")
     finally:

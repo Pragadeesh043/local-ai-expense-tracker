@@ -30,6 +30,7 @@ The desktop app uses LangGraph to route each request through a supervisor and th
 | **Dashboard** | Choose a month and currency. View a 12-month cash-flow chart, category spending, month-over-month changes, top merchants, and payment methods. Select a chart point or category to open matching transactions. |
 | **Transactions** | Search and filter by month, currency, category, or type. Add, edit, and delete entries. |
 | **Log** | Record expenses and income from one note. Review ambiguous entries, switch to manual entry, or undo the most recent saved batch. |
+| **Monthly review** | Compare spending against the previous month and a recent average, inspect what drove changes, and track month-end checks. |
 | **Budgets** | Set recurring monthly spending limits for each category and currency. See spending, remaining allowance, and any amount over budget. |
 | **Ask** | List transactions, compare periods, calculate totals, and ask follow-up questions. Open **View matching transactions** to inspect the rows behind a ledger answer. |
 | **Passbook** | Compare a bank PDF with the ledger and import only the rows you approve. |
@@ -40,6 +41,10 @@ The dashboard shows opening balance, income, spending, closing balance, and savi
 ### Category budgets
 
 A limit starts in the month selected when you save it and repeats in later months. Changing it in a later month preserves earlier limits. Unused allowance expires at the end of each month. Enter 0 to turn off a limit from the selected month onward.
+
+### Monthly review and month-end checklist
+
+Choose **Monthly review** and select a month and currency. Compare spending with the previous month and up to three prior months, then open the transactions behind changes in categories and merchants. The checklist flags expenses in OTHERS, possible duplicates, and budget overruns. Complete the two manual checks and choose **Mark reviewed**. Progress is saved locally per month and currency. Later ledger or budget changes can reopen a completed review.
 
 ### Ask follow-ups
 

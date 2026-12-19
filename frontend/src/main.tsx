@@ -7,6 +7,8 @@ import {AriaComponent,GridComponent,LegendComponent,TooltipComponent} from 'echa
 import {CanvasRenderer} from 'echarts/renderers'
 E.use([BarChart,LineChart,AriaComponent,GridComponent,LegendComponent,TooltipComponent,CanvasRenderer])
 import './style.css'
+import {MonthlyReview} from './monthly-review'
+import type {ReviewData} from './monthly-review'
 type Entry={id?:number|null;day:string;kind:string;name:string;cents:number;currency:string;category:string;payment:string;note:string}
 type Figures={month:string;opening:number;income:number;spending:number;closing:number;savings:number|null}
 type Budget={category:string;limit:number|null;spent:number;remaining:number|null}
@@ -18,10 +20,10 @@ type Answer={answer:string;ids:number[];filters:Record<string,unknown>|null}
 type Filters={month:string;currency:string;category:string;kind:string;search:string;payment:string;merchant:string;ids:number[]|null}
 type Editor={entry:Entry;private?:boolean;save:(entry:Entry)=>void}
 declare global{interface Window{pywebview?:{api:{call(op:string,body:unknown):Promise<{ok:boolean;value?:unknown;error?:string}>}}}}
-const tabs=['Dashboard','Transactions','Log','Ask','Budgets','Passbook','Settings'] as const
+const tabs=['Dashboard','Transactions','Log','Ask','Budgets','Monthly review','Passbook','Settings'] as const
 type Page=typeof tabs[number]
 const empty:Filters={month:'',currency:'',category:'',kind:'',search:'',payment:'',merchant:'',ids:null}
-const titles:Record<Page,string>={Dashboard:'Cash flow, spending patterns, and where your money went.',Transactions:'Find and manage entries in your local ledger.',Log:'Turn a plain-language note into ledger entries.',Ask:'Explore your ledger and refine the answer with a follow-up.',Budgets:'Recurring monthly limits by category and currency.',Passbook:'Compare a local bank PDF with your ledger before importing.',Settings:'Local model, display, and Excel controls.'}
+const titles:Record<Page,string>={Dashboard:'Cash flow, spending patterns, and where your money went.',Transactions:'Find and manage entries in your local ledger.',Log:'Turn a plain-language note into ledger entries.',Ask:'Explore your ledger and refine the answer with a follow-up.',Budgets:'Recurring monthly limits by category and currency.','Monthly review':'Check the ledger and see what changed this month.',Passbook:'Compare a local bank PDF with your ledger before importing.',Settings:'Local model, display, and Excel controls.'}
 const money=(n:number,code:string)=>new Intl.NumberFormat(code==='INR'?'en-IN':'en',{style:'currency',currency:code}).format(n/100)
 const monthName=(m:string)=>new Intl.DateTimeFormat('en',{month:'short',year:'numeric'}).format(new Date(m+'-01T12:00:00'))
 const today=()=>new Date(Date.now()-new Date().getTimezoneOffset()*60000).toISOString().slice(0,10)
@@ -63,11 +65,19 @@ function App(){
  const [question,Q]=useState(''),[answers,A]=useState<{question:string;value:Answer}[]>([])
  const [pass,Pass]=useState<PassRow[]>([]),[selection,Sel]=useState<number|null>(null),[approved,Ap]=useState<number[]>([])
  const [editor,Edit]=useState<Editor|null>(null),[budget,Limit]=useState<{category:string;amount:string}|null>(null)
+ const [review,Review]=useState<ReviewData|null>(null)
  async function work(label:string,fn:()=>Promise<void>){if(working.current)return;working.current=true;U(label);X('');H('');try{await fn()}catch(e){X((e as Error).message)}finally{U('');working.current=false}}
  async function refresh(){const all=await api<Entry[]>('transactions');R(all);B(old=>old?{...old,currencies:[...new Set([old.currency,...all.map(e=>e.currency)])].sort()}:old);S(await api<Status>('status'))}
  useEffect(()=>{let started=false;const init=()=>{if(started)return;started=true;void work('Opening your ledger',async()=>{const d=await api<Boot>('bootstrap');B(d);S(d);M(d.month);C(d.currency);if(d.warning)H(d.warning);await refresh()})}
  window.addEventListener('pywebviewready',init);if(window.pywebview?.api)init();return()=>window.removeEventListener('pywebviewready',init)},[])
  useEffect(()=>{if(!month||!currency)return;let active=true;api<Dash>('dashboard',{month,currency}).then(v=>{if(active)D(v)}).catch(e=>{if(active)X(e.message)});return()=>{active=false}},[month,currency,rows])
+ useEffect(()=>{
+   if(page!=='Monthly review'||!month||!currency)return
+   let active=true
+   Review(null)
+   api<ReviewData>('review',{month,currency}).then(value=>{if(active)Review(value)}).catch(e=>{if(active)X(e.message)})
+   return()=>{active=false}
+ },[page,month,currency,rows])
  useEffect(()=>{if(!boot)return;const id=setInterval(()=>{if(!working.current)void api<Status>('status').then(S).catch(()=>{})},15000);return()=>clearInterval(id)},[Boolean(boot)])
  useEffect(()=>{document.documentElement.dataset.motion=motion?'on':'off';localStorage.setItem('motion',motion?'on':'off')},[motion])
  function filter(changes:Partial<Filters>){F(old=>({...old,...changes}));O(0)}
@@ -88,8 +98,8 @@ function App(){
  const expenses:EChartsOption=dash?{...base,grid:{left:3,right:25,top:5,bottom:5,containLabel:true},xAxis:{type:'value',...axes},yAxis:{type:'category',inverse:true,data:dash.categories.map(x=>x[0])},series:[{type:'bar',barMaxWidth:18,data:dash.categories.map((x,i)=>({value:x[1],itemStyle:{color:['#188873','#5369bd','#b1744d','#8662aa','#3f83a7'][i%5],borderRadius:[0,5,5,0]}}))}]}:{}
 
  const period=<div className="period"><label>Month<input type="month" value={month} onChange={e=>{if(e.target.value)M(e.target.value)}}/></label><Select label="Currency" value={currency} values={boot.currencies} set={C}/></div>
- return <div className="app"><aside><div className="brand"><b>ET</b><strong>Expense<br/>Tracker</strong></div><nav aria-label="Main navigation">{tabs.map((name,i)=><button key={name} aria-current={page===name?'page':undefined} className={page===name?'active':''} onClick={()=>{X('');P(name)}}><span aria-hidden>{['◈','≡','＋','◇','◎','▤','⚙'][i]}</span>{name}</button>)}</nav><button className="report" onClick={()=>work('Opening Excel',async()=>{await api('open_report')})}>Open Excel report　↗</button></aside>
- <main><header><div><h1>{page==='Passbook'?'Reconcile passbook':page}</h1><p>{titles[page]}</p></div>{['Dashboard','Budgets','Ask'].includes(page)&&period}</header>
+ return <div className="app"><aside><div className="brand"><b>ET</b><strong>Expense<br/>Tracker</strong></div><nav aria-label="Main navigation">{tabs.map((name,i)=><button key={name} aria-current={page===name?'page':undefined} className={page===name?'active':''} onClick={()=>{X('');P(name)}}><span aria-hidden>{['◈','≡','＋','◇','◎','✓','▤','⚙'][i]}</span>{name}</button>)}</nav><button className="report" onClick={()=>work('Opening Excel',async()=>{await api('open_report')})}>Open Excel report　↗</button></aside>
+ <main><header><div><h1>{page==='Passbook'?'Reconcile passbook':page}</h1><p>{titles[page]}</p></div>{['Dashboard','Budgets','Ask','Monthly review'].includes(page)&&period}</header>
  {error&&<div className={'alert '+(editor||budget?'float':'')} role="alert">{error}<button onClick={()=>X('')} aria-label="Dismiss error">×</button></div>}
  {page==='Dashboard'&&dash&&<>
  <div className="metrics">{([['Opening balance',dash.current.opening,''],['Income',dash.current.income,'positive'],['Spending',dash.current.spending,'negative'],['Closing balance',dash.current.closing,'focus']] as [string,number,string][]).map(([name,v,tone])=><section className={'metric '+tone} key={name}><span>{name}</span><strong>{cash(v)}</strong>{name==='Closing balance'&&<small>Carried into next month</small>}</section>)}<section className="metric"><span>Savings rate</span><strong>{dash.current.savings===null?'—':(dash.current.savings*100).toFixed(1)+'%'}</strong></section></div>
@@ -110,6 +120,15 @@ function App(){
  {[...answers].reverse().map(({question:q,value},i)=><section className="panel answer" key={answers.length-i}><h2>{q}</h2><pre>{value.answer}</pre>{value.filters&&<><div className="chips">{['action','currency','category','kind','start','end','payment','name'].filter(k=>value.filters?.[k]).map(k=><span className="badge" key={k}>{k}: {String(value.filters?.[k])}</span>)}</div><button onClick={()=>drill({month:'',currency:'',ids:value.ids})}>View matching transactions</button></>}</section>)}</>}
  {page==='Budgets'&&dash&&<section className="panel"><h2>Monthly category limits</h2><p>Limits repeat each month. Unused amounts expire at month end.</p><div className="three budgets">{dash.budgets.map(b=><article className="budget" key={b.category}><h3>{b.category}</h3><strong>{cash(b.spent)}</strong><span>{b.limit===null?'No limit set':' of '+cash(b.limit)}</span>{b.limit!==null&&<><progress max={b.limit} value={Math.min(b.limit,b.spent)} aria-label={b.category+' budget use'}/><p className={(b.remaining??0)<0?'danger':''}>{cash(Math.abs(b.remaining??0))} {(b.remaining??0)<0?'over budget':'remaining'}</p></>}<button onClick={()=>Limit({category:b.category,amount:b.limit===null?'':(b.limit/100).toFixed(2)})}>Set limit</button></article>)}</div></section>}
 
+ {page==='Monthly review'&&(review&&review.month===month&&review.currency===currency
+  ?<MonthlyReview data={review} cash={cash} busy={!!busy}
+    drill={ids=>drill({month:'',ids})}
+    refresh={()=>void work('Refreshing monthly review',async()=>{Review(await api<ReviewData>('review',{month,currency}))})}
+    save={(manual,mark)=>void work(mark?'Marking month reviewed':'Saving checklist',async()=>{
+      const result=await api<ReviewData>('review_save',{month,currency,fingerprint:review.fingerprint,...manual,mark_reviewed:!!mark})
+      Review(result);if(mark)H('Month marked as reviewed.')
+    })}/>
+  :<section className="panel"><p>{error?'The review is unavailable. Switch months or reopen the screen to retry.':'Loading monthly review…'}</p></section>)}
  {page==='Passbook'&&<><section className="panel"><h2>Review a bank statement</h2><p>The PDF stays on this computer. Only explicitly approved rows are saved.</p><div className="actions start"><button className="primary" disabled={!!busy} onClick={()=>work('Reading PDF locally',async()=>{Pass(await api<PassRow[]>('passbook_open'));Ap([]);Sel(null)})}>Choose PDF</button>{!!pass.length&&<><button disabled={!!busy} onClick={()=>work('Refreshing ledger matches',async()=>{Pass(await api<PassRow[]>('passbook_refresh'));Ap([])})}>Refresh matches</button><button disabled={!!busy} onClick={()=>work('Closing review',async()=>{await api('passbook_close');Pass([]);Ap([]);Sel(null)})}>Cancel review</button><button className="primary" disabled={!approved.length||!!busy} onClick={savePass}>Import approved ({approved.length})</button></>}</div></section>
  {!!pass.length&&<section className="panel">{pass.some(r=>r.skipped)&&<p className="warning">Skipped pages: {pass.filter(r=>r.skipped).map(r=>r.page).join(', ')}. Check them separately.</p>}<div className="table-wrap passbook"><table><thead><tr><th>Approve</th><th>Page</th><th>Date</th><th>Type</th><th>Amount</th><th>Match</th><th>Review</th></tr></thead><tbody>{pass.map((r,i)=><tr key={i} className={selection===i?'selected':''}><td><input type="checkbox" aria-label={'Approve row '+(i+1)} checked={approved.includes(i)} disabled={r.skipped||!r.entry||r.pair!==null||!!busy} onChange={e=>Ap(old=>e.target.checked?[...old,i]:old.filter(x=>x!==i))}/></td><td>{r.page}</td><td>{r.day||'—'}</td><td>{r.entry?.kind||'—'}</td><td>{r.entry?money(r.entry.cents,r.entry.currency):'—'}</td><td>{r.pair!==null?'Already logged':r.status}</td><td><button className="link" onClick={()=>Sel(i)}>Details</button>{!r.skipped&&<button className="link" onClick={()=>Edit({entry:r.entry||{...blank(),day:r.day||today()},private:true,save:entry=>void work('Updating passbook review',async()=>{Pass(await api<PassRow[]>('passbook_edit',{index:i,entry}));Ap([]);Edit(null)})})}>Edit</button>}</td></tr>)}</tbody></table></div>
  {selection!==null&&pass[selection]&&<div className="match"><h3>Page {pass[selection].page} · {pass[selection].status}</h3>{pass[selection].issues.map(issue=><p key={issue}>{issue}</p>)}{pass[selection].candidates.map(e=><div key={e.id} className="datum"><span>#{e.id} · {e.day} · {e.name} · {money(e.cents,e.currency)}</span><button disabled={!!busy} onClick={()=>work('Updating match',async()=>{Pass(await api<PassRow[]>('passbook_pair',{index:selection,id:pass[selection].pair===e.id?null:e.id}));Ap(old=>old.filter(i=>i!==selection))})}>{pass[selection].pair===e.id?'Clear match':'Mark already logged'}</button></div>)}</div>}</section>}</>}
