@@ -2,6 +2,10 @@
 
 A Windows expense tracker with an interactive WebView2 dashboard, recurring category budgets, and a local assistant that supports follow-up questions. Log income and expenses in plain language, reconcile bank passbooks, and keep an Excel report up to date. Ollama processes notes locally and SQLite stores the ledger.
 
+## Download for Windows
+
+[Download ExpenseTracker.exe](https://github.com/Pragadeesh043/local-ai-expense-tracker/releases/latest/download/ExpenseTracker.exe) for Windows x64. Open the downloaded file to launch the app. It uses the Microsoft Edge WebView2 Runtime and a local Ollama installation for AI features.
+
 ## Screenshots
 
 These screenshots use a sample ledger.
